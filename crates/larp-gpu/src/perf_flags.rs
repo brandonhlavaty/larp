@@ -67,6 +67,16 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_bufobj_dirty_upload() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_BUFOBJ_DIRTY_UPLOAD",
+        "write-watch partial dirty-page uploads for buffer objects",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
