@@ -1,0 +1,140 @@
+
+name: Build Windows NVIDIA UPDATE
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version for the UPDATE ZIP"
+        required: false
+        default: "test"
+        type: string
+
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Larp UPDATE
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Locate DirectX Shader Compiler
+        shell: pwsh
+        run: |
+          $sdk = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+
+          $dxc = Get-ChildItem $sdk -Filter dxc.exe -Recurse |
+            Where-Object { $_.FullName -match '\\x64\\dxc\.exe$' } |
+            Select-Object -First 1
+
+          if (!$dxc) {
+            throw "Could not find Windows SDK x64 dxc.exe"
+          }
+
+          $dxc.DirectoryName | Out-File $env:GITHUB_PATH -Append
+          Write-Host "Found DXC: $($dxc.FullName)"
+
+      - name: Build Larp
+        shell: pwsh
+        run: |
+          cargo build --release -p larp
+
+          if (!(Test-Path "target\release\larp.exe")) {
+            throw "Build did not produce larp.exe"
+          }
+
+      - name: Determine version
+        id: version
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $version = "${{ inputs.version }}"
+          } else {
+            $version = "${{ github.ref_name }}".TrimStart("v")
+          }
+
+          if ($version -notmatch '^[A-Za-z0-9._-]+$') {
+            throw "Invalid version: $version"
+          }
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Package UPDATE ZIP
+        shell: pwsh
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $stage = "$env:RUNNER_TEMP\package"
+          $zip = "larp-v$version-windows-nvidia-UPDATE.zip"
+
+          New-Item -ItemType Directory -Force `
+            "$stage\Larp\bin" | Out-Null
+
+          Copy-Item `
+            "target\release\larp.exe" `
+            "$stage\Larp\bin\larp.exe"
+
+          Compress-Archive `
+            -Path "$stage\Larp" `
+            -DestinationPath $zip `
+            -CompressionLevel Optimal
+
+          # Verify archive contents
+          $contents = tar -tf $zip
+          if ($contents -notcontains "Larp/bin/larp.exe") {
+            throw "UPDATE ZIP has an unexpected directory structure"
+          }
+
+          Write-Host "Created $zip"
+
+      - name: Generate SHA-256
+        shell: pwsh
+        run: |
+          $zip = "larp-v${{ steps.version.outputs.version }}-windows-nvidia-UPDATE.zip"
+
+          Get-FileHash $zip -Algorithm SHA256 |
+            ForEach-Object {
+              "$($_.Hash)  $zip" |
+                Out-File SHA256SUMS.txt -Encoding ascii
+            }
+
+          Get-FileHash "target\release\larp.exe" -Algorithm SHA256 |
+            ForEach-Object {
+              "$($_.Hash)  larp.exe" |
+                Out-File SHA256SUMS.txt -Append -Encoding ascii
+            }
+
+          Get-Content SHA256SUMS.txt
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Larp-Windows-NVIDIA-UPDATE
+          path: |
+            larp-v*-windows-nvidia-UPDATE.zip
+            SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub prerelease
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Larp ${{ github.ref_name }} - Windows NVIDIA UPDATE
+          prerelease: true
+          generate_release_notes: true
+          files: |
+            larp-v*-windows-nvidia-UPDATE.zip
+            SHA256SUMS.txt
