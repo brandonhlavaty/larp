@@ -8359,6 +8359,15 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        struct CopyPhaseGuard(u64);
+        impl Drop for CopyPhaseGuard {
+            fn drop(&mut self) {
+                if self.0 != 0 {
+                    larp_core::phase::copy_send_done(larp_core::phase::now_us().saturating_sub(self.0));
+                }
+            }
+        }
+        let _copy_phase = CopyPhaseGuard(if larp_core::phase::enabled() { larp_core::phase::now_us().max(1) } else { 0 });
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
             let c = &copies[i];
@@ -10885,6 +10894,15 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        struct SubmitPhaseGuard(u64);
+        impl Drop for SubmitPhaseGuard {
+            fn drop(&mut self) {
+                if self.0 != 0 {
+                    larp_core::phase::host_submit_done(self.0, larp_core::phase::now_us());
+                }
+            }
+        }
+        let _submit_phase = SubmitPhaseGuard(if larp_core::phase::enabled() { larp_core::phase::now_us().max(1) } else { 0 });
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -14787,6 +14805,12 @@ impl Meter {
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+        }
+        if larp_core::phase::enabled() {
+            static PREV_DRAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let total_drawn = crate::draw::drawn();
+            let prev = PREV_DRAWN.swap(total_drawn, Ordering::Relaxed);
+            larp_core::phase::present_end(total_drawn.saturating_sub(prev));
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");

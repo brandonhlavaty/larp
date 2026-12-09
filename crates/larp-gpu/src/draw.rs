@@ -1714,6 +1714,16 @@ struct Picks {
     views: u32,
 }
 
+thread_local! {
+    static DEFER_HEAP_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes the calling thread's lists skip the heap-buffers pass when the previous
+/// frame already ran it (the split lighting workers set it for their phase).
+pub fn set_defer_heap_pass(defer: bool) {
+    DEFER_HEAP_PASS.with(|d| d.set(defer));
+}
+
 /// The views of [`Picks`]' slots that read one host copy: where they begin
 /// and end in title memory, each with the number of views there. The span
 /// they cover is from the lowest beginning to the highest end.
@@ -3798,6 +3808,13 @@ impl State {
         // of one frame is seen a frame late.
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         let frame = crate::frame::current();
+        let last = FRAME.load(Ordering::Relaxed);
+        if last == frame {
+            return Some(gpu);
+        }
+        if DEFER_HEAP_PASS.with(|d| d.get()) && last != u64::MAX && frame <= last.saturating_add(1) {
+            return Some(gpu);
+        }
         if FRAME.swap(frame, Ordering::Relaxed) == frame {
             return Some(gpu);
         }
