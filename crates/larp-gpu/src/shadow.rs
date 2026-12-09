@@ -98,6 +98,10 @@ pub(crate) struct Shadow {
     /// The frame a title buffer's copy was last asked for in (for the
     /// count of small copies asked for per frame, [`SMALL`]).
     seen: AtomicU64,
+    /// The last frame [`draw::State::heap_buffers`] refreshed this unwatched
+    /// copy (`u64::MAX`: never). Replaces a global `Mutex<FastMap>` lookup per
+    /// span during the once-per-frame heap views pass.
+    whole_refresh_frame: AtomicU64,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// `buffer` is in the card's memory and `data` maps it there
@@ -128,6 +132,11 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Journal generation of the last `watch::dirty_4k_spans` reset for an
+    /// `uploaded` buffer object (`0` = uninitialized, `u64::MAX` = not write-watched).
+    bufobj_asked: AtomicU64,
+    /// Serializes incremental dirty-page uploads for an `uploaded` buffer object.
+    bufobj_upload_lock: Mutex<()>,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -1797,6 +1806,34 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    /// Marks `frame` as the last frame this unwatched copy was refreshed by
+    /// the heap views pass (at most once per frame). Returns `true` if the
+    /// refresh should proceed, `false` if already refreshed in `frame`.
+    pub(crate) fn try_mark_whole_frame(&self, frame: u64) -> bool {
+        let last = self.whole_refresh_frame.load(Ordering::Relaxed);
+        if last != u64::MAX && frame < last.saturating_add(1) {
+            return false;
+        }
+        self.whole_refresh_frame.store(frame, Ordering::Relaxed);
+        true
+    }
+
+    /// The buffer object backing an uploaded copy, if any.
+    pub(crate) fn uploaded_object(&self) -> Option<&Arc<crate::bufobj::Object>> {
+        self.uploaded.as_ref()
+    }
+
+    /// Clamps `asked` bytes at `address` to the copy's bounds.
+    pub(crate) fn clamp_len(&self, address: u64, asked: u64) -> u64 {
+        asked.min(self.start + self.len - address)
+    }
+
+    /// Whether this copy is the fed graphics heap (`crate::heapfeed`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn is_fed(&self) -> bool {
+        self.fed
+    }
+
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id
@@ -1969,6 +2006,7 @@ impl Shadow {
             },
             card: None,
             seen: AtomicU64::new(u64::MAX),
+            whole_refresh_frame: AtomicU64::new(u64::MAX),
             window: false,
             mapped: false,
             owned: false,
@@ -1977,6 +2015,8 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            bufobj_asked: AtomicU64::new(0),
+            bufobj_upload_lock: Mutex::new(()),
             readback: None,
             held: Default::default(),
             slab: None,
@@ -2213,6 +2253,14 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        #[cfg(not(feature = "diagnostics"))]
+        if crate::perf_flags::opt_bufobj_dirty_upload() {
+            let init_gen = match crate::watch::dirty_4k_spans(start as usize, len as usize, 0) {
+                Some((now, _)) => now,
+                None => u64::MAX,
+            };
+            *shadow.bufobj_asked.get_mut() = init_gen;
+        }
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -3689,6 +3737,31 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     };
     match shadow {
         Some(shadow) => {
+            #[cfg(not(feature = "diagnostics"))]
+            if crate::perf_flags::opt_bufobj_dirty_upload() {
+                let _guard = shadow.bufobj_upload_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let since = shadow.bufobj_asked.load(Ordering::Acquire);
+                if since != 0 && since != u64::MAX {
+                    match crate::watch::dirty_4k_spans(shadow.start as usize, shadow.len as usize, since) {
+                        Some((now, spans)) => {
+                            shadow.bufobj_asked.store(now, Ordering::Release);
+                            if spans.is_empty() {
+                                return crate::bufobj::Closed::BeforeUse;
+                            }
+                            let dirty_bytes: usize = spans.iter().map(|&(a, b)| b - a).sum();
+                            if (dirty_bytes as u64) * 4 < shadow.len * 3 {
+                                owned_upload_spans(&shadow, &spans, dirty_bytes as u64, Upload::Written);
+                                return crate::bufobj::Closed::Sent;
+                            }
+                        }
+                        None => {
+                            shadow.bufobj_asked.store(u64::MAX, Ordering::Release);
+                        }
+                    }
+                }
+                owned_upload(&shadow, Upload::Written);
+                return crate::bufobj::Closed::Sent;
+            }
             owned_upload(&shadow, Upload::Written);
             crate::bufobj::Closed::Sent
         }
@@ -3793,6 +3866,7 @@ pub(crate) enum Upload {
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
+    pub(crate) dst_at: u64,
     pub(crate) offset: u64,
     pub(crate) len: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
@@ -3830,6 +3904,29 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
 
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
 static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OWNED_EPOCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OWNED_IN_FLIGHT: [std::sync::atomic::AtomicUsize; 2] = [
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+];
+static OWNED_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OWNED_WAIT_MTX: Mutex<()> = Mutex::new(());
+static OWNED_WAIT_CV: std::sync::Condvar = std::sync::Condvar::new();
+static OWNED_DRAIN_LOCK: Mutex<()> = Mutex::new(());
+
+#[inline]
+fn owned_wait_in_flight(epoch: usize) {
+    if OWNED_IN_FLIGHT[epoch].load(Ordering::Acquire) == 0 {
+        return;
+    }
+    OWNED_WAITERS.fetch_add(1, Ordering::SeqCst);
+    let mut guard = OWNED_WAIT_MTX.lock().unwrap_or_else(|e| e.into_inner());
+    while OWNED_IN_FLIGHT[epoch].load(Ordering::SeqCst) != 0 {
+        guard = OWNED_WAIT_CV.wait(guard).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(guard);
+    OWNED_WAITERS.fetch_sub(1, Ordering::SeqCst);
+}
 
 /// Uploads of taken buffers' bytes since the start, by [`Upload`]: count
 /// and bytes each, then those that found no upload buffer.
@@ -3934,6 +4031,12 @@ fn owned_upload_held(
 ) {
     let len = shadow.len;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+    let epoch = OWNED_EPOCH.load(Ordering::Relaxed);
+    OWNED_IN_FLIGHT[epoch].fetch_add(1, Ordering::AcqRel);
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, dst_at: 0, offset, len, arena });
+    OWNED_WAITING.store(true, Ordering::Release);
+    drop(sends);
+
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
     match &shadow.uploaded {
@@ -3982,8 +4085,82 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
-    OWNED_WAITING.store(true, Ordering::Release);
+
+    let prev = OWNED_IN_FLIGHT[epoch].fetch_sub(1, Ordering::SeqCst);
+    if prev == 1 && OWNED_WAITERS.load(Ordering::SeqCst) > 0 {
+        let _guard = OWNED_WAIT_MTX.lock().unwrap_or_else(|e| e.into_inner());
+        OWNED_WAIT_CV.notify_all();
+    }
+}
+
+/// Uploads only the dirty byte subranges `spans` (`(offset, end)` relative to
+/// `shadow.start`) of an `uploaded` buffer object into one contiguous staging piece.
+#[cfg(not(feature = "diagnostics"))]
+fn owned_upload_spans(shadow: &Arc<Shadow>, spans: &[(usize, usize)], total_len: u64, why: Upload) {
+    let mut made: Option<crate::staging::Made> = None;
+    loop {
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        match sends.staging.cut_from(total_len, &mut made) {
+            Ok(piece) => {
+                let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+                let epoch = OWNED_EPOCH.load(Ordering::Relaxed);
+                OWNED_IN_FLIGHT[epoch].fetch_add(1, Ordering::AcqRel);
+                let mut cursor = 0u64;
+                for &(a, b) in spans {
+                    let span_len = (b - a) as u64;
+                    sends.sends.push(OwnedSend {
+                        copy: shadow.clone(),
+                        upload: upload.clone(),
+                        dst_at: a as u64,
+                        offset: offset + cursor,
+                        len: span_len,
+                        arena,
+                    });
+                    cursor += span_len;
+                }
+                OWNED_WAITING.store(true, Ordering::Release);
+                drop(sends);
+                drop(made);
+
+                // SAFETY: `data` points to `total_len` mapped bytes in the upload piece.
+                let into = unsafe { std::slice::from_raw_parts_mut(data, total_len as usize) };
+                let mut dst_off = 0usize;
+                for &(a, b) in spans {
+                    let span_len = b - a;
+                    let dst = &mut into[dst_off..dst_off + span_len];
+                    if !crate::host::read_title((shadow.start as usize + a) as *const u8, dst) {
+                        dst.fill(0);
+                    }
+                    dst_off += span_len;
+                }
+                if let Some(object) = &shadow.uploaded {
+                    let why = match why {
+                        Upload::First => crate::bufobj::Sent::First,
+                        Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+                    };
+                    crate::bufobj::sent(object, why, into);
+                }
+
+                let prev = OWNED_IN_FLIGHT[epoch].fetch_sub(1, Ordering::SeqCst);
+                if prev == 1 && OWNED_WAITERS.load(Ordering::SeqCst) > 0 {
+                    let _guard = OWNED_WAIT_MTX.lock().unwrap_or_else(|e| e.into_inner());
+                    OWNED_WAIT_CV.notify_all();
+                }
+                return;
+            }
+            Err(want) => {
+                drop(sends);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        no_upload(shadow);
+                        return;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -3998,12 +4175,18 @@ pub(crate) fn owned_sends_waiting() -> bool {
 /// arenas they were cut from are used again once that submission has
 /// finished.
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
-    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    OWNED_WAITING.store(false, Ordering::Release);
-    let sends = std::mem::take(&mut s.sends);
-    for send in &sends {
-        s.staging.taken(send.arena, number);
-    }
+    let _drain = OWNED_DRAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (old_epoch, sends) = {
+        let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let old_epoch = OWNED_EPOCH.fetch_xor(1, Ordering::AcqRel);
+        OWNED_WAITING.store(false, Ordering::Release);
+        let sends = std::mem::take(&mut s.sends);
+        for send in &sends {
+            s.staging.taken(send.arena, number);
+        }
+        (old_epoch, sends)
+    };
+    owned_wait_in_flight(old_epoch);
     sends
 }
 
